@@ -1,0 +1,9 @@
+.env
+.auth/
+__pycache__/
+.pytest_cache/
+*.xlsx
+inbox/
+*.csv
+api_usage.csv
+*.pdf
