@@ -14,7 +14,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 
 from .adapters.excel import HRSickReport, ReferenceGuideWorkbook
-from .adapters.manual import ManualCallLog, ManualLive, ManualTeams
+from .adapters.manual import ManualCallLog, ManualLive, ManualTeams, ManualZC
 from .adapters.zaqencare import make_zaqencare
 from .config import Settings
 from .models import Booking, Program, Session, Shift
@@ -129,6 +129,124 @@ def cmd_triage(a, s: Settings) -> None:
                 inbox.mark_done(call)
 
 
+def _site_now(s: Settings) -> datetime:
+    if not s.site_timezone:
+        return datetime.now()
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo(s.site_timezone)).replace(tzinfo=None)
+
+
+def _reports(a, s: Settings):
+    from .ivr.data import Reports
+    return Reports(s.ivr_dir / ("demo" if a.demo else "live") / "reports.db")
+
+
+def cmd_ivr(a, s: Settings) -> None:
+    """Answer calls that Asterisk sends us (see docker-compose.yml)."""
+    import shutil
+    from .ivr import flow
+    from .ivr.data import CsvShifts, load_staff, write_demo
+    from .ivr.server import IvrServer
+    from .ivr.speech import Prompts
+
+    if a.demo:
+        staff_csv, shifts_csv = write_demo(s.ivr_dir / "demo", _site_now(s))
+    elif s.staff_csv and s.shifts_csv:
+        staff_csv, shifts_csv = s.staff_csv, s.shifts_csv
+    else:
+        sys.exit("Set STAFF_CSV and SHIFTS_CSV in .env, or add --demo to use made-up data")
+
+    staff, shifts = load_staff(staff_csv), CsvShifts(shifts_csv)
+    (s.ivr_dir / "recordings").mkdir(parents=True, exist_ok=True)
+    prompts = Prompts(s.ivr_dir / "sounds")
+    texts = list(flow.FIXED_PROMPTS)
+    for e in staff.values():     # make the voice files now, so callers rarely wait for them
+        for i, shift in enumerate(shifts.upcoming(e, _site_now(s), flow.MAX_SHIFTS), 1):
+            texts += [flow.shift_option(i, shift), flow.shift_chosen(shift)]
+    print("Preparing voice prompts...", flush=True)
+    prompts.prepare(texts)
+    # Asterisk plays this one by itself, so it needs a fixed name.
+    shutil.copyfile(prompts.folder / f"{prompts.name(flow.UNAVAILABLE)}.wav", prompts.folder / "unavailable.wav")
+
+    sick = flow.SickCallFlow(staff, shifts, _reports(a, s), lambda: _site_now(s), s.urgent_hours,
+                             lambda msg: print(msg, flush=True))
+    with IvrServer(("127.0.0.1", 4573), sick, prompts) as server:
+        print(f"Ready for calls ({'made-up' if a.demo else 'real'} data). Ctrl+C to stop.", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("Stopped")
+
+
+def cmd_review(a, s: Settings) -> None:
+    """Show reported sick calls with the drafted steps; with --execute, work through them."""
+    reports = _reports(a, s)
+    new = reports.new()
+    if not new:
+        print("No new sick calls")
+        return
+    bank = HRSickReport(s.hr_report_path) if s.hr_report_path and not a.demo else _NoSickBank()
+    if a.demo or not s.zc_base_url:
+        _review(a, s, reports, new, bank, ManualZC())      # made-up shifts are not in ZaqenCare
+        return
+    with _zc(s, a.execute) as zc:
+        _review(a, s, reports, new, bank, zc)
+
+
+def _review(a, s: Settings, reports, new, bank, zc) -> None:
+    from .agent.triage import preview
+    whisper = None
+    for r in new:
+        audio = s.ivr_dir / "recordings" / r.recording
+        reason = r.reason
+        if reason is None and a.whisper and audio.exists():
+            from .intake.sources import LocalWhisper
+            whisper = whisper or LocalWhisper()
+            reason = whisper.transcribe(audio)
+            reports.set_reason(r.id, reason)
+        plan = plan_sick_call(r.shift, r.called_at, zc, ManualLive(), ManualTeams(), bank)
+        if not r.number_matches:
+            plan.notes.insert(0, f"CHECK WHO CALLED: {r.caller_number or 'hidden number'} is not "
+                                 f"{r.shift.employee}'s number on file")
+        print(f"\n=== #{r.id} {r.shift.employee}, called {r.called_at:%b %d %H:%M} ===")
+        print(f"Message: {reason or (audio if audio.exists() else 'none left')}")
+        print(preview(plan))
+        if not a.execute:
+            continue
+        answer = input("Work on this one? [y = yes, d = dismiss, N = later] ").strip().lower()
+        if answer == "d":
+            reports.set_status(r.id, "dismissed")
+        elif answer == "y":
+            Runner(ManualCallLog(), "confirm").run(plan)
+            if all(x.done for x in plan.actions):
+                reports.set_status(r.id, "handled")
+            else:
+                print("Some steps were skipped, so this stays on the list")
+
+
+def _twilio(s: Settings):
+    from .intake.twilio import Twilio
+    return Twilio(s.twilio_account_sid, s.twilio_auth_token)
+
+
+def cmd_call_me(a, s: Settings) -> None:
+    if not a.execute:
+        print(f"Dry run: Twilio would ring {s.my_phone or '(MY_PHONE not set)'} from "
+              f"{s.twilio_number or '(TWILIO_NUMBER not set)'} and record your message. Add --execute to call.")
+        return
+    sid = _twilio(s).call_me(s.my_phone, s.twilio_number)
+    print(f"Calling {s.my_phone} ({sid}). After you hang up, run: python -m oncall twilio-pull")
+
+
+def cmd_twilio_pull(a, s: Settings) -> None:
+    saved, ignored = _twilio(s).pull(s.inbox_dir, s.twilio_allowed_callers, a.days)
+    for f in saved:
+        print(f"Saved {f}")
+    print(f"{len(saved)} new recording(s), {ignored} ignored (caller not in TWILIO_ALLOWED_CALLERS)")
+    if saved:
+        print("Next: python -m oncall triage --whisper --interactive")
+
+
 def cmd_zc_login(a, s: Settings) -> None:
     from .adapters.zaqencare.browser import interactive_login
     interactive_login(s)
@@ -187,11 +305,34 @@ def main(argv=None) -> None:
     gp.add_argument("--execute", action="store_true", help="after review, run approved plans")
     gp.set_defaults(fn=cmd_triage)
 
+    ip = sub.add_parser("ivr", help="Answer the sick-call phone menu (Asterisk must be running)")
+    ip.add_argument("--demo", action="store_true", help="use made-up staff and shifts")
+    ip.set_defaults(fn=cmd_ivr)
+
+    rp = sub.add_parser("review", help="Review sick calls taken by the phone menu")
+    rp.add_argument("--demo", action="store_true", help="review calls made with the made-up data")
+    rp.add_argument("--whisper", action="store_true", help="transcribe messages locally with faster-whisper")
+    rp.add_argument("--execute", action="store_true", help="work through the steps, confirming each")
+    rp.set_defaults(fn=cmd_review)
+
+    cp = sub.add_parser("call-me", help="Twilio rings MY_PHONE and records your message")
+    cp.add_argument("--execute", action="store_true", help="really place the call (Twilio charges for it)")
+    cp.set_defaults(fn=cmd_call_me)
+
+    pp = sub.add_parser("twilio-pull", help="Download new Twilio recordings into the inbox")
+    pp.add_argument("--days", type=int, default=2, help="how far back to look (default 2)")
+    pp.set_defaults(fn=cmd_twilio_pull)
+
     sub.add_parser("zc-login", help="Log in to ZaqenCare once and save the session").set_defaults(fn=cmd_zc_login)
     sub.add_parser("zc-codegen", help="Record ZC selectors with Playwright codegen").set_defaults(fn=cmd_zc_codegen)
 
     a = p.parse_args(argv)
-    a.fn(a, Settings.load())
+    from .adapters.zaqencare.api import ZaqenCareError
+    from .intake.twilio import TwilioError
+    try:
+        a.fn(a, Settings.load())
+    except (TwilioError, ZaqenCareError) as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

@@ -7,3 +7,4 @@ inbox/
 *.csv
 api_usage.csv
 *.pdf
+ivr_data/

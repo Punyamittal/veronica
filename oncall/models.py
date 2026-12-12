@@ -54,7 +54,7 @@ class Shift:
 
     @property
     def hours(self) -> float:
-        return _minutes(self.start, self.end) / 60
+        return _minutes(self.start, self.end) % (24 * 60) / 60   # overnight shifts end the next day
 
 
 @dataclass(frozen=True)

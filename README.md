@@ -2,9 +2,11 @@
 
 Automates the workflows in `On-Call Workflow Sick Calls, Booking Ended Early & Call Logging.pdf`.
 
-ZaqenCare (ZC) has no API yet, so ZC is driven through the browser with Playwright. ZC sits behind one
-interface (`oncall/ports.py → SchedulingSystem`). When ZC ships an API, fill in
-`oncall/adapters/zaqencare/api.py` and set `ZC_BACKEND=api`. No workflow code changes.
+ZaqenCare (ZC) is changed through the internal API its own website uses (`ZC_BACKEND=api`,
+`oncall/adapters/zaqencare/api.py`). It is undocumented, so a ZC update may break it. So far it can mark someone
+unavailable (sick); it refuses unless exactly one scheduled shift matches. The other actions are not built.
+ZC sits behind one interface (`oncall/ports.py → SchedulingSystem`), so workflows do not depend on this.
+`python -m oncall zc-login` saves a login that lasts about 8 hours.
 
 ```
 oncall/
@@ -12,7 +14,7 @@ oncall/
   rules.py               pure rules from the PDF (Sick Paid/Unpaid, Teams subject, gap, trim order)
   ports.py               one interface per system: ZC, Live, Teams, On Call Log, HR report, Reference Guide
   workflows/             A sick_call, B short_staffed, C booking_ended_early; plan → approve → execute
-  adapters/zaqencare/    browser.py (Playwright, now) | api.py (later) | selectors.py (all ZC selectors)
+  adapters/zaqencare/    api.py (in use) | browser.py (Playwright, unchecked) | selectors.py (placeholders)
   adapters/excel.py      HR Sick Entitlement tab, Reference Guide OR Wiggle Room tab
   adapters/manual.py     Teams / Live / On Call Log: print what to paste until Graph access exists
 ```
@@ -41,6 +43,46 @@ python -m oncall triage inbox/call1.txt --caller 4165550101 --interactive --verb
 python -m oncall triage --execute          # every call in inbox/, then move to inbox/processed/
 ```
 
+## Sick-call phone menu (pilot)
+
+Callers press 1, type their employee number, pick their shift and leave a short message. The menu only saves
+the report; the coordinator reviews the drafted steps. Pressing 0, pressing nothing, repeated mistakes, a shift
+starting within `URGENT_HOURS`, or any failure rings the coordinator.
+
+```
+softphone ──SIP──► Asterisk (Docker, telephony/) ──FastAGI──► python -m oncall ivr ──► ivr_data/*/reports.db ──► review
+```
+
+Try it with made-up data (Docker Desktop must be running, and `SIP_PASSWORD` set in `.env`):
+
+```
+docker compose up -d --build              # phone system
+python -m oncall ivr --demo               # menu; leave this window open
+python -m oncall review --demo            # drafted steps; --whisper to transcribe, --execute to work through them
+docker compose down                       # stop the phone system
+```
+
+Softphone account: user `worker`, server `127.0.0.1`, UDP, password = `SIP_PASSWORD`. Dial **600**.
+Demo employee numbers: 1001 (three shifts), 1002 (starts soon), 1003 (no shifts). A second softphone logged in
+as `coordinator` receives the transferred calls.
+
+Files: `oncall/ivr/flow.py` (menu and wording), `server.py` (Asterisk connection), `speech.py` (voice), `data.py`.
+
+Before real use: a phone line (SIP trunk), an always-on server, a carrier-level fallback to the on-call phone,
+a real schedule export, alerts to the coordinator, and a decision on how long recordings are kept.
+
+## Phone calls through Twilio
+
+```
+python -m oncall call-me --execute               # Twilio rings MY_PHONE; speak after the beep, hang up
+python -m oncall twilio-pull                     # download new recordings into inbox/
+python -m oncall triage --whisper --interactive  # transcribe locally, draft plans
+```
+
+Fill in the Twilio block in `.env`. Recordings are polled, so no web server or tunnel is needed.
+To let people dial in, put `RECORD_TWIML` from `oncall/intake/twilio.py` in a TwiML Bin and select it as
+the Twilio number's "A call comes in" handler. Recordings also stay in the Twilio account until deleted there.
+
 ## Setup
 
 ```
@@ -64,8 +106,8 @@ python -m pytest
 
 ## Not done yet
 
-- **ZC selectors are placeholders.** Record real ones with `python -m oncall zc-codegen` and put them in
-  `adapters/zaqencare/selectors.py`. `list_bookings` (reading the schedule) is not built.
+- **ZaqenCare:** only marking someone sick is built. Assigning, adding, editing, cancelling and listing are not.
+  The browser backend's selectors are still placeholders.
 - **Teams, Live, On Call Log** print instructions for now; Graph-backed adapters come next.
 - **Excel layouts are assumed** (see tests). Check them against the real workbooks.
 - **Rules marked (confirm) in the PDF** are flagged `CONFIRM` in `rules.py`: Sick Paid/Unpaid cut-off,

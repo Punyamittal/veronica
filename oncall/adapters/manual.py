@@ -9,10 +9,21 @@ from __future__ import annotations
 import itertools
 from typing import Callable
 
-from ..models import OnCallLogEntry, Shift
+from ..models import LeaveType, OnCallLogEntry, Shift
 from ..rules import fmt_day, fmt_range
 
 Out = Callable[[str], None]
+
+
+class ManualZC:
+    """For sick calls, until ZC can be driven reliably."""
+
+    def __init__(self, out: Out = print):
+        self.out = out
+
+    def mark_unavailable(self, shift: Shift, leave: LeaveType) -> None:
+        self.out(f"[ZC] Mark {shift.employee} unavailable ({leave.value}) for {fmt_day(shift.day)} "
+                 f"{fmt_range(shift.start, shift.end)} {shift.program.value}")
 
 
 class ManualTeams:

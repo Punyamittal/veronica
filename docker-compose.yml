@@ -1,0 +1,15 @@
+name: zaqen-phone
+services:
+  asterisk:
+    build: telephony
+    environment:
+      SIP_PASSWORD: ${SIP_PASSWORD:?set SIP_PASSWORD in .env}
+      IVR_BIND_IP: ${IVR_BIND_IP:-127.0.0.1}
+    ports:
+      # 127.0.0.1 = only softphones on this computer can connect
+      - "${IVR_BIND_IP:-127.0.0.1}:5060:5060/udp"
+      - "${IVR_BIND_IP:-127.0.0.1}:10000-10019:10000-10019/udp"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./ivr_data:/oncall

@@ -11,4 +11,4 @@ def make_zaqencare(settings: Settings):
     if settings.zc_backend == "api":
         from .api import ZaqenCareAPI
         return ZaqenCareAPI(settings)
-    raise ValueError(f"Unknown ZC_BACKEND: {settings.zc_backend!r} (use 'browser' or 'api')")
+    raise ValueError(f"Unknown ZC_BACKEND: {settings.zc_backend!r} (use 'api' or 'browser')")
